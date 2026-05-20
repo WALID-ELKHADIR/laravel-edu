@@ -10,17 +10,23 @@ const C = {
   green:"#22C55E",amber:"#F59E0B",red:"#EF4444",yellow:"#EAB308",
 };
 
-// ─── USER KEY : chaque visiteur a sa propre clé localStorage ─────────────────
-// La clé est stockée dans le navigateur → 0 pour chaque nouveau visiteur
-const USER_KEY = (() => {
-  let k = localStorage.getItem("_uid");
-  if (!k) { k = "u_" + Math.random().toString(36).slice(2,10); localStorage.setItem("_uid", k); }
-  return k;
-})();
-const LS_MODS  = USER_KEY + "_mods_v4";
-const LS_NOTES = USER_KEY + "_notes_v4";
+// ─── STORAGE KEYS ────────────────────────────────────────────────────────────
+// CLÉ FIXE par navigateur — ne change pas au refresh
+// On utilise une clé stable "_uid" qui persiste dans localStorage
+function getOrCreateUserId() {
+  try {
+    let uid = localStorage.getItem("_laraveledu_uid");
+    if (!uid) {
+      uid = "u_" + Math.random().toString(36).slice(2, 10);
+      localStorage.setItem("_laraveledu_uid", uid);
+    }
+    return uid;
+  } catch {
+    return "u_default";
+  }
+}
 
-// ─── CURRICULUM ──────────────────────────────────────────────────────────────
+// ─── CURRICULUM (structure initiale — sans état done) ────────────────────────
 const INIT_MODULES = [
   { id:1,  icon:"🚀", title:"Introduction à Laravel",      sub:"Comprendre l'écosystème",       level:"Débutant",      color:C.accent,  duration:"2h",  xp:100,
     lessons:[
@@ -124,6 +130,69 @@ const INIT_MODULES = [
       {id:"12-5",title:"Tests, déploiement & bonnes pratiques",type:"project",xp:100},
     ]},
 ];
+
+// ─── STORAGE HELPERS ─────────────────────────────────────────────────────────
+// On stocke UNIQUEMENT les IDs des leçons terminées — simple et fiable
+// Structure : { "1-1": true, "1-2": true, ... }
+// Chaque visiteur a ses propres clés grâce à son UID unique
+
+function loadDoneSet(uid) {
+  try {
+    const raw = localStorage.getItem(`_led_done_${uid}`);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (typeof parsed === "object" && parsed !== null) return parsed;
+    return {};
+  } catch {
+    return {};
+  }
+}
+
+function saveDoneSet(uid, doneSet) {
+  try {
+    localStorage.setItem(`_led_done_${uid}`, JSON.stringify(doneSet));
+  } catch {}
+}
+
+function loadNotes(uid) {
+  try {
+    const raw = localStorage.getItem(`_led_notes_${uid}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveNotes(uid, notes) {
+  try {
+    localStorage.setItem(`_led_notes_${uid}`, JSON.stringify(notes));
+  } catch {}
+}
+
+// ─── MERGE DONE STATE INTO MODULES ───────────────────────────────────────────
+// On combine la structure statique (INIT_MODULES) avec l'état done (doneSet)
+// IMPORTANT : locked se calcule APRÈS avoir mergé done, pas avant
+function buildModules(doneSet) {
+  const merged = INIT_MODULES.map(m => ({
+    ...m,
+    lessons: m.lessons.map(l => ({
+      ...l,
+      done: !!doneSet[l.id],
+    })),
+  }));
+
+  // Calcul du locked basé sur les vrais états done
+  return merged.map((m, i) => {
+    const done = m.lessons.filter(l => l.done).length;
+    const pct  = m.lessons.length ? Math.round(done / m.lessons.length * 100) : 0;
+    // Premier module toujours débloqué
+    // Les suivants : débloqués si TOUTES les leçons du précédent sont done
+    const prevComplete = i === 0 ? true : merged[i - 1].lessons.every(l => l.done);
+    return { ...m, progress: pct, locked: !prevComplete };
+  });
+}
 
 // ─── ALL LESSON CONTENT ───────────────────────────────────────────────────────
 const LESSONS = {
@@ -1146,29 +1215,6 @@ Route::middleware('auth')->group(fn()=>{...})
 @can('update',$article) <a>Modifier</a> @endcan`},
 ];
 
-// ─── PER-BROWSER PROGRESS HELPERS ─────────────────────────────────────────────
-// Chaque visiteur commence à 0 grâce à sa propre clé localStorage unique
-function useLS(key, def) {
-  const [v, setV] = useState(() => {
-    try { const s = localStorage.getItem(key); return s ? JSON.parse(s) : def; }
-    catch { return def; }
-  });
-  const set = useCallback(x => {
-    setV(x);
-    try { localStorage.setItem(key, JSON.stringify(x)); } catch {}
-  }, [key]);
-  return [v, set];
-}
-
-function computeMods(raw) {
-  return raw.map((m, i) => {
-    const done = m.lessons.filter(l => l.done).length;
-    const pct  = m.lessons.length ? Math.round(done / m.lessons.length * 100) : 0;
-    const prevComplete = i === 0 ? true : raw[i-1].lessons.every(l => l.done);
-    return { ...m, progress: pct, locked: !prevComplete };
-  });
-}
-
 // ─── UI HELPERS ───────────────────────────────────────────────────────────────
 function Ring({ pct, color, size=52, stroke=4 }) {
   const r = size/2 - stroke - 1, circ = 2*Math.PI*r;
@@ -1549,8 +1595,8 @@ function ExamMode({ onExit }) {
 function Notes({ notes, setNotes }) {
   const [text,setText] = useState(""), [tag,setTag] = useState("général");
   const tagC = {général:C.muted,important:C.red,révision:C.amber,question:C.purple};
-  const add = ()=>{ if(!text.trim())return; setNotes(n=>[...n,{id:Date.now(),text:text.trim(),tag,date:new Date().toLocaleDateString("fr-FR")}]); setText(""); };
-  const del = id => setNotes(n=>n.filter(x=>x.id!==id));
+  const add = ()=>{ if(!text.trim())return; setNotes([...notes,{id:Date.now(),text:text.trim(),tag,date:new Date().toLocaleDateString("fr-FR")}]); setText(""); };
+  const del = id => setNotes(notes.filter(x=>x.id!==id));
   return (
     <div style={{padding:"24px 28px",maxWidth:760,margin:"0 auto"}}>
       <h2 style={{fontSize:20,fontWeight:800,marginBottom:6}}>📝 Mes notes</h2>
@@ -1585,33 +1631,106 @@ function Notes({ notes, setNotes }) {
 const NAV=[{id:"dashboard",icon:"⊞",label:"Dashboard"},{id:"curriculum",icon:"📚",label:"Curriculum"},{id:"exam",icon:"📝",label:"Examen"},{id:"cheatsheet",icon:"⚡",label:"Cheat Sheet"},{id:"notes",icon:"📓",label:"Notes"}];
 
 export default function App(){
-  const [rawMods,setRawMods] = useLS(LS_MODS, INIT_MODULES);
+  // ── Initialisation STABLE de l'UID (ne change jamais au refresh) ──
+  const [uid] = useState(() => getOrCreateUserId());
+
+  // ── État done : juste un dict { lessonId: true } ─────────────────
+  // Chargé une seule fois depuis localStorage au montage
+  const [doneSet, setDoneSetRaw] = useState(() => loadDoneSet(uid));
+
+  // Wrapper qui sauvegarde automatiquement dans localStorage à chaque changement
+  const setDoneSet = useCallback((updater) => {
+    setDoneSetRaw(prev => {
+      const next = typeof updater === "function" ? updater(prev) : updater;
+      saveDoneSet(uid, next);
+      return next;
+    });
+  }, [uid]);
+
+  // ── Notes ─────────────────────────────────────────────────────────
+  const [notes, setNotesRaw] = useState(() => loadNotes(uid));
+  const setNotes = useCallback((updater) => {
+    setNotesRaw(prev => {
+      const next = typeof updater === "function" ? updater(prev) : updater;
+      saveNotes(uid, next);
+      return next;
+    });
+  }, [uid]);
+
+  // ── Navigation ────────────────────────────────────────────────────
   const [view,setView] = useState("dashboard");
-  const [selMod,setSelMod] = useState(null);
-  const [selLesson,setSelLesson] = useState(null);
+  const [selModId,setSelModId] = useState(null);
+  const [selLessonId,setSelLessonId] = useState(null);
   const [sideOpen,setSideOpen] = useState(true);
-  const [notes,setNotes] = useLS(LS_NOTES,[]);
   const [sheetIdx,setSheetIdx] = useState(0);
 
-  const modules = computeMods(rawMods);
-  const allLessons = modules.flatMap(m=>m.lessons);
-  const totalDone = allLessons.filter(l=>l.done).length;
+  // ── Modules calculés à partir de doneSet (re-calculé à chaque changement) ──
+  // C'est la SOURCE DE VÉRITÉ : structure statique + état done
+  const modules = buildModules(doneSet);
+
+  // Stats globales
+  const allLessons = modules.flatMap(m => m.lessons);
+  const totalDone = allLessons.filter(l => l.done).length;
   const totalLessons = allLessons.length;
-  const totalXp = allLessons.filter(l=>l.done).reduce((a,l)=>a+l.xp,0);
-  const totalXpMax = allLessons.reduce((a,l)=>a+l.xp,0);
-  const globalPct = totalLessons?Math.round(totalDone/totalLessons*100):0;
-  const level = totalXp===0?"🌱 Débutant":totalXp<300?"📗 Novice":totalXp<700?"⚡ Intermédiaire":totalXp<1200?"🔥 Avancé":"🏆 Expert";
+  const totalXp = allLessons.filter(l => l.done).reduce((a,l) => a + l.xp, 0);
+  const totalXpMax = allLessons.reduce((a,l) => a + l.xp, 0);
+  const globalPct = totalLessons ? Math.round(totalDone / totalLessons * 100) : 0;
+  const level = totalXp === 0 ? "🌱 Débutant" : totalXp < 300 ? "📗 Novice" : totalXp < 700 ? "⚡ Intermédiaire" : totalXp < 1200 ? "🔥 Avancé" : "🏆 Expert";
 
-  const isLessonLocked = (mod,idx) => mod.locked || (idx>0 && !mod.lessons[idx-1].done);
-  const currentMod = selMod ? modules.find(m=>m.id===selMod.id)||selMod : null;
+  // Module et leçon sélectionnés
+  const currentMod = selModId ? modules.find(m => m.id === selModId) : null;
+  const selLesson = selLessonId && currentMod ? currentMod.lessons.find(l => l.id === selLessonId) : null;
 
-  const completeLesson = useCallback((modId, lessonId) => {
-    setRawMods(prev=>prev.map(m=>m.id!==modId?m:{...m,lessons:m.lessons.map(l=>l.id===lessonId?{...l,done:true}:l)}));
-  },[setRawMods]);
+  // ── Vérification de verrouillage BASÉE SUR doneSet ────────────────
+  // Une leçon est verrouillée si :
+  // 1. Son module est locked (module précédent pas completé)
+  // 2. La leçon précédente dans le même module n'est pas done
+  const isLessonLocked = useCallback((mod, idx) => {
+    if (mod.locked) return true;
+    if (idx === 0) return false;
+    // La leçon précédente doit être done
+    return !mod.lessons[idx - 1].done;
+  }, []);
 
-  const goTo = v => { setView(v); if(!["module","lesson"].includes(v)){setSelMod(null);setSelLesson(null);} };
-  const openModule = mod => { setSelMod(mod); setView("module"); };
-  const openLesson = (mod,lesson) => { setSelMod(mod); setSelLesson(lesson); setView("lesson"); };
+  // ── Marquer une leçon comme terminée ─────────────────────────────
+  const completeLesson = useCallback((lessonId) => {
+    setDoneSet(prev => ({ ...prev, [lessonId]: true }));
+  }, [setDoneSet]);
+
+  // ── Navigation ────────────────────────────────────────────────────
+  const goTo = (v) => {
+    setView(v);
+    if (!["module","lesson"].includes(v)) {
+      setSelModId(null);
+      setSelLessonId(null);
+    }
+  };
+
+  const openModule = (mod) => {
+    setSelModId(mod.id);
+    setView("module");
+  };
+
+  const openLesson = (mod, lesson) => {
+    setSelModId(mod.id);
+    setSelLessonId(lesson.id);
+    setView("lesson");
+  };
+
+  // ── Handler fin de leçon ─────────────────────────────────────────
+  const handleLessonDone = useCallback(() => {
+    if (!currentMod || !selLesson) return;
+    completeLesson(selLesson.id);
+    // Trouver la prochaine leçon dans le module
+    const idx = currentMod.lessons.findIndex(l => l.id === selLesson.id);
+    const nextLesson = currentMod.lessons[idx + 1];
+    if (nextLesson) {
+      setSelLessonId(nextLesson.id);
+    } else {
+      setView("module");
+      setSelLessonId(null);
+    }
+  }, [currentMod, selLesson, completeLesson]);
 
   return (
     <div style={{background:C.bg,minHeight:"100vh",display:"flex",fontFamily:"'Segoe UI',system-ui,-apple-system,sans-serif",color:C.text}}>
@@ -1660,7 +1779,7 @@ export default function App(){
                 {currentMod.lessons.map((l,i)=>{
                   const locked=isLessonLocked(currentMod,i);
                   return <button key={l.id} onClick={()=>{if(!locked)openLesson(currentMod,l);}}
-                    style={{width:"100%",display:"flex",alignItems:"center",gap:8,padding:"7px 12px",borderRadius:8,border:"none",background:selLesson?.id===l.id?C.faint:"transparent",color:locked?C.faint:l.done?C.text:C.muted,fontSize:12.5,cursor:locked?"not-allowed":"pointer",textAlign:"left",marginBottom:1,transition:"background .12s"}}>
+                    style={{width:"100%",display:"flex",alignItems:"center",gap:8,padding:"7px 12px",borderRadius:8,border:"none",background:selLessonId===l.id?C.faint:"transparent",color:locked?C.faint:l.done?C.text:C.muted,fontSize:12.5,cursor:locked?"not-allowed":"pointer",textAlign:"left",marginBottom:1,transition:"background .12s"}}>
                     <span style={{fontSize:9,color:l.done?C.green:locked?C.faint:C.muted,flexShrink:0}}>{l.done?"●":locked?"🔒":"○"}</span>
                     <span style={{overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{l.title}</span>
                   </button>;
@@ -1849,21 +1968,20 @@ export default function App(){
           )}
 
           {/* ─── LESSON ─── */}
-          {view==="lesson"&&selLesson&&currentMod&&(
-            <LessonPage
-              lessonId={selLesson.id}
-              modColor={currentMod.color}
-              isLocked={isLessonLocked(currentMod,currentMod.lessons.findIndex(l=>l.id===selLesson.id))}
-              onBack={()=>setView("module")}
-              onDone={()=>{
-                completeLesson(currentMod.id,selLesson.id);
-                const idx=currentMod.lessons.findIndex(l=>l.id===selLesson.id);
-                const next=currentMod.lessons[idx+1];
-                if(next){ setSelLesson(next); }
-                else { setView("module"); }
-              }}
-            />
-          )}
+          {view==="lesson"&&selLesson&&currentMod&&(()=>{
+            const lessonIdx = currentMod.lessons.findIndex(l => l.id === selLesson.id);
+            const locked = isLessonLocked(currentMod, lessonIdx);
+            return (
+              <LessonPage
+                key={selLesson.id}
+                lessonId={selLesson.id}
+                modColor={currentMod.color}
+                isLocked={locked}
+                onBack={()=>{ setView("module"); setSelLessonId(null); }}
+                onDone={handleLessonDone}
+              />
+            );
+          })()}
 
           {view==="exam"&&<ExamMode onExit={()=>goTo("dashboard")}/>}
 
